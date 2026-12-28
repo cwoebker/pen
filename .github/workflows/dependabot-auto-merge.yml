@@ -179,7 +179,7 @@ jobs:
             done <<< "${commit_statuses}"
 
             if [ "${failed}" -gt 0 ]; then
-              echo "Aborting auto-merge because a PR check failed."
+              echo "::error::Aborting auto-merge because a PR check failed."
               exit 1
             fi
 
@@ -205,7 +205,7 @@ jobs:
             exit 0
           done
 
-          echo "Timed out after ${timeout_seconds}s waiting for PR checks on ${SHA}."
+          echo "::error::Timed out after ${timeout_seconds}s waiting for PR checks on ${SHA}."
           exit 1
 
       - name: Squash-merge Dependabot PR
@@ -241,20 +241,20 @@ jobs:
           # remote deletion when the PR is already merged, so delete via the refs API.
           state=$(gh pr view "${PR_URL}" --json state --jq .state)
           if [ "${state}" != "MERGED" ]; then
-            echo "PR is ${state} after merge; leaving the head branch in place."
+            echo "::error::PR is ${state} after merge; leaving the head branch in place."
             exit 1
           fi
 
           head_ref=$(gh pr view "${PR_URL}" --json headRefName --jq .headRefName)
           if [ "${head_ref}" != "${HEAD_REF}" ]; then
-            echo "PR head ref changed from ${HEAD_REF} to ${head_ref}; refusing to delete."
+            echo "::error::PR head ref changed from ${HEAD_REF} to ${head_ref}; refusing to delete."
             exit 1
           fi
 
           case "${head_ref}" in
             dependabot/*) ;;
             *)
-              echo "Refusing to delete non-Dependabot head branch: ${head_ref}"
+              echo "::error::Refusing to delete non-Dependabot head branch: ${head_ref}"
               exit 1
               ;;
           esac
@@ -273,6 +273,7 @@ jobs:
           elif grep -Eq 'HTTP 404|HTTP 422|Reference does not exist' <<< "${delete_output}"; then
             echo "Head branch ${head_ref} is already gone."
           else
+            echo "::error::Failed to delete head branch ${head_ref}:"
             printf '%s\n' "${delete_output}" >&2
             exit "${delete_status}"
           fi
