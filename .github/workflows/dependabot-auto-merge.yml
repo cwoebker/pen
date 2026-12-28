@@ -187,7 +187,7 @@ jobs:
             # ci.yml has registered, and treat a commit with no statuses as ready.
             if [ -n "${missing}" ] || [ "${pending}" -gt 0 ]; then
               stable_since=""
-              echo "Checks not ready yet (missing=${missing:-none}, pending=${pending}). Sleeping ${poll_seconds}s."
+              echo "Checks not ready yet (seen=${seen}, missing=${missing:-none}, pending=${pending}). Sleeping ${poll_seconds}s."
               sleep "${poll_seconds}"
               continue
             fi
