@@ -56,8 +56,14 @@ jobs:
           # Keep in sync with the job names in ci.yml.
           required_checks=$'ruff\nty\npytest (3.11)\npytest (3.12)\npytest (3.13)'
           timeout_seconds=1200
-          interval_seconds=15
+          interval_seconds=10
+          initial_wait_seconds=10
+          grace_seconds=10
           started=$SECONDS
+          green_once=0
+
+          echo "Waiting ${initial_wait_seconds}s for CI checks to register on ${SHA}"
+          sleep "$initial_wait_seconds"
 
           while :; do
             elapsed=$((SECONDS - started))
@@ -87,6 +93,7 @@ jobs:
                 exit 1
               fi
               echo "Waiting for CI checks to appear (${elapsed}s): ${missing}"
+              green_once=0
               sleep "$interval_seconds"
               continue
             fi
@@ -99,6 +106,7 @@ jobs:
                 exit 1
               fi
               echo "$(jq 'length' <<<"$pending") check(s) still running (${elapsed}s elapsed)"
+              green_once=0
               sleep "$interval_seconds"
               continue
             fi
@@ -127,6 +135,7 @@ jobs:
                   exit 1
                 fi
                 echo "Commit statuses still pending (${elapsed}s elapsed)"
+                green_once=0
                 sleep "$interval_seconds"
                 continue
               fi
@@ -137,6 +146,15 @@ jobs:
                 jq -r '.[] | "- \(.context): \(.state)"' <<<"$failed_statuses"
                 exit 1
               fi
+            fi
+
+            # Re-poll once after a short grace period so late CI check runs
+            # can register before merging.
+            if [ "$green_once" -eq 0 ]; then
+              green_once=1
+              echo "All CI checks on ${SHA} succeeded; waiting ${grace_seconds}s for any late check runs."
+              sleep "$grace_seconds"
+              continue
             fi
 
             echo "All CI checks on ${SHA} succeeded."
@@ -151,6 +169,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
           current="$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)"
@@ -161,3 +181,34 @@ jobs:
           # Direct merge: master has no required status checks, so --auto would
           # merge immediately without waiting for CI.
           gh pr merge --squash "$PR_URL"
+
+          # GITHUB_TOKEN merges do not trigger "Automatically delete head branches".
+          state="$(gh pr view "$PR_URL" --json state --jq .state)"
+          if [ "$state" != "MERGED" ]; then
+            echo "PR is ${state}; not deleting head branch."
+            exit 0
+          fi
+
+          case "$HEAD_REF" in
+            dependabot/*) ;;
+            *)
+              echo "::error::Refusing to delete unexpected head branch: ${HEAD_REF}"
+              exit 1
+              ;;
+          esac
+
+          pr_head="$(gh pr view "$PR_URL" --json headRefName --jq .headRefName)"
+          if [ "$pr_head" != "$HEAD_REF" ]; then
+            echo "::error::PR head ref ${pr_head} does not match ${HEAD_REF}; not deleting."
+            exit 1
+          fi
+
+          if delete_output="$(gh api -X DELETE "repos/${REPO}/git/refs/heads/${HEAD_REF}" 2>&1)"; then
+            echo "Deleted head branch ${HEAD_REF}."
+          elif grep -Eq 'HTTP 404|HTTP 422' <<<"$delete_output"; then
+            echo "Head branch ${HEAD_REF} already gone; continuing."
+          else
+            printf '%s\n' "$delete_output"
+            echo "::error::Failed to delete head branch ${HEAD_REF}"
+            exit 1
+          fi
