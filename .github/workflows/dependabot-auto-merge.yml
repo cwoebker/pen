@@ -1,11 +1,11 @@
 name: Dependabot auto-merge
 
+# pull_request_target is required so GITHUB_TOKEN has write access on
+# Dependabot PRs. This workflow never checks out pull request head code.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
-# Write scopes are required to squash-merge. checks/statuses are read so this
-# job can wait for CI without checking out the pull request.
 permissions:
   contents: write
   pull-requests: write
@@ -19,11 +19,9 @@ concurrency:
 jobs:
   auto-merge:
     name: auto-merge
-    # Dependabot pull_request workflows get a read-only GITHUB_TOKEN, so this
-    # has to run on pull_request_target. Never check out the PR head here.
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -31,184 +29,256 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Skip major updates
-        if: >-
-          steps.metadata.outputs.update-type != 'version-update:semver-minor'
-          && steps.metadata.outputs.update-type != 'version-update:semver-patch'
+      - name: Allow only minor and patch updates
+        id: classify
         env:
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-        run: |
-          echo "Leaving ${UPDATE_TYPE:-unknown} update for a manual merge."
-
-      - name: Wait for CI checks
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
-          || steps.metadata.outputs.update-type == 'version-update:semver-patch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_ID: ${{ github.run_id }}
-          SELF_CHECK: ${{ github.job }}
+          UPDATED_DEPENDENCIES_JSON: ${{ steps.metadata.outputs.updated-dependencies-json }}
         run: |
           set -euo pipefail
 
+          is_allowed() {
+            case "$1" in
+              version-update:semver-minor|version-update:semver-patch) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          merge=false
+          reason="update type is not minor or patch"
+
+          if [ -n "${UPDATE_TYPE}" ] && [ "${UPDATE_TYPE}" != "null" ]; then
+            echo "Dependabot update-type: ${UPDATE_TYPE}"
+            if is_allowed "${UPDATE_TYPE}"; then
+              merge=true
+              reason="${UPDATE_TYPE}"
+            else
+              reason="${UPDATE_TYPE} is left for manual review"
+            fi
+          else
+            # Grouped PRs can omit the top-level update-type. Fall back to
+            # per-dependency metadata and require every update to be minor/patch.
+            echo "Top-level update-type is empty; inspecting updated-dependencies-json"
+            if [ -z "${UPDATED_DEPENDENCIES_JSON}" ] || [ "${UPDATED_DEPENDENCIES_JSON}" = "null" ]; then
+              reason="no Dependabot update metadata"
+            else
+              total=$(jq 'length' <<<"${UPDATED_DEPENDENCIES_JSON}")
+              echo "Updated dependencies (${total}):"
+              jq -r '.[] | "  - \(.dependencyName): \(.updateType // "unknown")"' <<<"${UPDATED_DEPENDENCIES_JSON}"
+              unsafe=$(jq '[.[] | select(.updateType != "version-update:semver-minor" and .updateType != "version-update:semver-patch")] | length' <<<"${UPDATED_DEPENDENCIES_JSON}")
+              if [ "${total}" -gt 0 ] && [ "${unsafe}" -eq 0 ]; then
+                merge=true
+                reason="grouped minor/patch updates"
+              else
+                reason="grouped update includes a major or unknown version change"
+              fi
+            fi
+          fi
+
+          echo "merge=${merge}" >> "${GITHUB_OUTPUT}"
+          echo "reason=${reason}" >> "${GITHUB_OUTPUT}"
+          if [ "${merge}" = "true" ]; then
+            echo "Eligible for auto-merge (${reason})."
+          else
+            echo "Skipping auto-merge (${reason})."
+          fi
+
+      - name: Wait for PR checks
+        if: steps.classify.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SELF_JOB: ${{ github.job }}
+          SELF_WORKFLOW: ${{ github.workflow }}
+        run: |
+          set -euo pipefail
+
+          # Give Vercel a moment to register the commit status and check run.
+          initial_wait_seconds=10
+          poll_seconds=10
+          timeout_seconds=900
+          grace_seconds=10
+
           # Keep in sync with the job names in ci.yml.
           required_checks=$'ruff\nty\npytest (3.11)\npytest (3.12)\npytest (3.13)'
-          timeout_seconds=1200
-          interval_seconds=10
-          initial_wait_seconds=10
-          grace_seconds=10
-          started=$SECONDS
-          green_once=0
 
-          echo "Waiting ${initial_wait_seconds}s for CI checks to register on ${SHA}"
-          sleep "$initial_wait_seconds"
+          is_self_check() {
+            local name="$1"
+            [ "${name}" = "${SELF_JOB}" ] && return 0
+            [ "${name}" = "auto-merge" ] && return 0
+            [ "${name}" = "${SELF_WORKFLOW} / ${SELF_JOB}" ] && return 0
+            [ "${name}" = "${SELF_WORKFLOW} / auto-merge" ] && return 0
+            return 1
+          }
 
-          while :; do
-            elapsed=$((SECONDS - started))
+          echo "Waiting ${initial_wait_seconds}s for checks to register on ${SHA}"
+          sleep "${initial_wait_seconds}"
 
-            # filter=latest so a cancelled CI rerun does not keep an old failure.
-            # --paginate --slurp keeps multi-page responses as one JSON array.
-            pages="$(gh api --paginate --slurp \
-              "repos/${REPO}/commits/${SHA}/check-runs?per_page=100&filter=latest")"
-            others="$(jq --arg self "$SELF_CHECK" --arg run "$RUN_ID" '
-              [.[].check_runs[]
-                | select(.name != $self)
-                | select(((.details_url // "") | contains("/actions/runs/" + $run + "/")) | not)
-              ]
-            ' <<<"$pages")"
+          deadline=$((SECONDS + timeout_seconds))
+          stable_since=""
 
+          while (( SECONDS < deadline )); do
+            pending=0
+            failed=0
+            seen=0
             missing=""
+            seen_names=""
+
+            check_runs=$(
+              gh api --paginate \
+                "repos/${REPO}/commits/${SHA}/check-runs?filter=latest&per_page=100" \
+                --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv'
+            )
+            commit_statuses=$(
+              gh api "repos/${REPO}/commits/${SHA}/status" \
+                --jq '.statuses[] | [.context, .state] | @tsv'
+            )
+
+            while IFS=$'\t' read -r name status conclusion; do
+              [ -z "${name}" ] && continue
+              if is_self_check "${name}"; then
+                echo "Ignoring this workflow's own check: ${name} (${status}/${conclusion:-none})"
+                continue
+              fi
+              seen=$((seen + 1))
+              seen_names="${seen_names}${name}"$'\n'
+              echo "Check run: ${name} status=${status} conclusion=${conclusion:-none}"
+              if [ "${status}" != "completed" ]; then
+                pending=$((pending + 1))
+                continue
+              fi
+              case "${conclusion}" in
+                success|skipped|neutral) ;;
+                *)
+                  echo "Check run failed: ${name} (${conclusion})"
+                  failed=$((failed + 1))
+                  ;;
+              esac
+            done <<< "${check_runs}"
+
             while IFS= read -r check; do
-              [ -z "$check" ] && continue
-              if ! jq -e --arg name "$check" 'any(.[]; .name == $name)' >/dev/null <<<"$others"; then
+              [ -z "${check}" ] && continue
+              if ! grep -Fxq -- "${check}" <<< "${seen_names}"; then
                 missing="${missing}${missing:+, }${check}"
               fi
-            done <<<"$required_checks"
+            done <<< "${required_checks}"
 
-            if [ -n "$missing" ]; then
-              if [ "$elapsed" -ge "$timeout_seconds" ]; then
-                echo "::error::Timed out after ${elapsed}s waiting for CI checks to appear: ${missing}"
-                exit 1
-              fi
-              echo "Waiting for CI checks to appear (${elapsed}s): ${missing}"
-              green_once=0
-              sleep "$interval_seconds"
-              continue
-            fi
+            while IFS=$'\t' read -r context state; do
+              [ -z "${context}" ] && continue
+              seen=$((seen + 1))
+              echo "Commit status: ${context} state=${state}"
+              case "${state}" in
+                success) ;;
+                pending) pending=$((pending + 1)) ;;
+                *)
+                  echo "Commit status failed: ${context} (${state})"
+                  failed=$((failed + 1))
+                  ;;
+              esac
+            done <<< "${commit_statuses}"
 
-            pending="$(jq '[.[] | select(.status != "completed")]' <<<"$others")"
-            if [ "$(jq 'length' <<<"$pending")" -gt 0 ]; then
-              if [ "$elapsed" -ge "$timeout_seconds" ]; then
-                echo "::error::Timed out after ${elapsed}s with checks still running:"
-                jq -r '.[] | "- \(.name): \(.status)"' <<<"$pending"
-                exit 1
-              fi
-              echo "$(jq 'length' <<<"$pending") check(s) still running (${elapsed}s elapsed)"
-              green_once=0
-              sleep "$interval_seconds"
-              continue
-            fi
-
-            failed="$(jq '[.[] | select(
-              .conclusion != "success"
-              and .conclusion != "skipped"
-              and .conclusion != "neutral"
-            )]' <<<"$others")"
-            if [ "$(jq 'length' <<<"$failed")" -gt 0 ]; then
-              echo "::error::Refusing to merge; check(s) did not succeed:"
-              jq -r '.[] | "- \(.name): \(.conclusion)"' <<<"$failed"
+            if [ "${failed}" -gt 0 ]; then
+              echo "Aborting auto-merge because a PR check failed."
               exit 1
             fi
 
-            # Combined status is pending with total_count 0 when a commit has no
-            # statuses at all; that is the normal case for this repository.
-            status_json="$(gh api "repos/${REPO}/commits/${SHA}/status")"
-            status_count="$(jq '.total_count' <<<"$status_json")"
-            if [ "$status_count" -gt 0 ]; then
-              pending_statuses="$(jq '[.statuses[] | select(.state == "pending")]' <<<"$status_json")"
-              if [ "$(jq 'length' <<<"$pending_statuses")" -gt 0 ]; then
-                if [ "$elapsed" -ge "$timeout_seconds" ]; then
-                  echo "::error::Timed out after ${elapsed}s with commit statuses still pending:"
-                  jq -r '.[] | "- \(.context): \(.state)"' <<<"$pending_statuses"
-                  exit 1
-                fi
-                echo "Commit statuses still pending (${elapsed}s elapsed)"
-                green_once=0
-                sleep "$interval_seconds"
-                continue
-              fi
-
-              failed_statuses="$(jq '[.statuses[] | select(.state != "success")]' <<<"$status_json")"
-              if [ "$(jq 'length' <<<"$failed_statuses")" -gt 0 ]; then
-                echo "::error::Refusing to merge; commit status(es) did not succeed:"
-                jq -r '.[] | "- \(.context): \(.state)"' <<<"$failed_statuses"
-                exit 1
-              fi
+            # Python CI has no Vercel status. Wait until every required job from
+            # ci.yml has registered, and treat a commit with no statuses as ready.
+            if [ -n "${missing}" ] || [ "${pending}" -gt 0 ]; then
+              stable_since=""
+              echo "Checks not ready yet (missing=${missing:-none}, pending=${pending}). Sleeping ${poll_seconds}s."
+              sleep "${poll_seconds}"
+              continue
             fi
 
             # Re-poll once after a short grace period so late CI check runs
             # can register before merging.
-            if [ "$green_once" -eq 0 ]; then
-              green_once=1
-              echo "All CI checks on ${SHA} succeeded; waiting ${grace_seconds}s for any late check runs."
-              sleep "$grace_seconds"
+            if [ -z "${stable_since}" ]; then
+              stable_since=${SECONDS}
+              echo "Checks look green; waiting ${grace_seconds}s for any late check runs."
+              sleep "${grace_seconds}"
               continue
             fi
 
-            echo "All CI checks on ${SHA} succeeded."
+            echo "All registered PR checks succeeded on ${SHA}."
             exit 0
           done
 
-      - name: Squash-merge
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
-          || steps.metadata.outputs.update-type == 'version-update:semver-patch'
+          echo "Timed out after ${timeout_seconds}s waiting for PR checks on ${SHA}."
+          exit 1
+
+      - name: Squash-merge Dependabot PR
+        if: steps.classify.outputs.merge == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-          SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
-          current="$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)"
-          if [ "$current" != "$SHA" ]; then
-            echo "PR head moved ${SHA} -> ${current}; leaving the merge to the newer run."
+
+          current_sha=$(gh pr view "${PR_URL}" --json headRefOid --jq .headRefOid)
+          state=$(gh pr view "${PR_URL}" --json state --jq .state)
+
+          if [ "${state}" != "OPEN" ]; then
+            echo "PR is ${state}; nothing to merge."
             exit 0
           fi
-          # Direct merge: master has no required status checks, so --auto would
-          # merge immediately without waiting for CI.
-          gh pr merge --squash "$PR_URL"
+
+          if [ "${current_sha}" != "${EXPECTED_SHA}" ]; then
+            echo "PR head moved from ${EXPECTED_SHA} to ${current_sha}; leaving merge to the newer run."
+            exit 0
+          fi
+
+          # Direct squash merge: GitHub Free private repos cannot enable auto-merge.
+          gh pr merge --squash "${PR_URL}"
 
           # GITHUB_TOKEN merges do not trigger "Automatically delete head branches".
-          state="$(gh pr view "$PR_URL" --json state --jq .state)"
-          if [ "$state" != "MERGED" ]; then
-            echo "PR is ${state}; not deleting head branch."
-            exit 0
+          # gh pr merge --delete-branch can start without a checkout, but it skips
+          # remote deletion when the PR is already merged, so delete via the refs API.
+          state=$(gh pr view "${PR_URL}" --json state --jq .state)
+          if [ "${state}" != "MERGED" ]; then
+            echo "PR is ${state} after merge; leaving the head branch in place."
+            exit 1
           fi
 
-          case "$HEAD_REF" in
+          head_ref=$(gh pr view "${PR_URL}" --json headRefName --jq .headRefName)
+          if [ "${head_ref}" != "${HEAD_REF}" ]; then
+            echo "PR head ref changed from ${HEAD_REF} to ${head_ref}; refusing to delete."
+            exit 1
+          fi
+
+          case "${head_ref}" in
             dependabot/*) ;;
             *)
-              echo "::error::Refusing to delete unexpected head branch: ${HEAD_REF}"
+              echo "Refusing to delete non-Dependabot head branch: ${head_ref}"
               exit 1
               ;;
           esac
 
-          pr_head="$(gh pr view "$PR_URL" --json headRefName --jq .headRefName)"
-          if [ "$pr_head" != "$HEAD_REF" ]; then
-            echo "::error::PR head ref ${pr_head} does not match ${HEAD_REF}; not deleting."
-            exit 1
+          if [ "${HEAD_REPO}" != "${REPO}" ]; then
+            echo "Head branch lives on ${HEAD_REPO:-unknown}; not deleting a fork branch."
+            exit 0
           fi
 
-          if delete_output="$(gh api -X DELETE "repos/${REPO}/git/refs/heads/${HEAD_REF}" 2>&1)"; then
-            echo "Deleted head branch ${HEAD_REF}."
-          elif grep -Eq 'HTTP 404|HTTP 422' <<<"$delete_output"; then
-            echo "Head branch ${HEAD_REF} already gone; continuing."
+          set +e
+          delete_output=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${head_ref}" 2>&1)
+          delete_status=$?
+          set -e
+          if [ "${delete_status}" -eq 0 ]; then
+            echo "Deleted head branch ${head_ref}."
+          elif grep -Eq 'HTTP 404|HTTP 422|Reference does not exist' <<< "${delete_output}"; then
+            echo "Head branch ${head_ref} is already gone."
           else
-            printf '%s\n' "$delete_output"
-            echo "::error::Failed to delete head branch ${HEAD_REF}"
-            exit 1
+            printf '%s\n' "${delete_output}" >&2
+            exit "${delete_status}"
           fi
+
+      - name: Leave major updates for manual review
+        if: steps.classify.outputs.merge != 'true'
+        env:
+          REASON: ${{ steps.classify.outputs.reason }}
+        run: echo "Not auto-merging this Dependabot PR (${REASON})."
