@@ -183,7 +183,7 @@ network.
 That bumps `pyproject.toml`, refreshes `uv.lock`, tags the commit and starts
 the release workflow. The release workflow checks the tag against the project
 version and checks the version is not on PyPI already, then builds, runs the
-suite on 3.11 to 3.13, publishes with trusted publishing and creates the GitHub
+suite on 3.11 to 3.15, publishes with trusted publishing and creates the GitHub
 release from the changelog section. If a step fails nothing is published.
 
 ## Contribute
