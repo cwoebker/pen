@@ -54,7 +54,7 @@ jobs:
           set -euo pipefail
 
           # Keep in sync with the job names in ci.yml.
-          required_checks=$'ruff\nty\npytest (3.11)\npytest (3.12)\npytest (3.13)'
+          required_checks=$'ruff\nty\npytest (3.11)\npytest (3.12)\npytest (3.13)\npytest (3.14)\npytest (3.15)'
           timeout_seconds=1200
           interval_seconds=15
           started=$SECONDS
